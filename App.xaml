@@ -24,12 +24,18 @@
             <Style x:Key="CaptionStyle" TargetType="TextBlock">
                 <Setter Property="FontFamily" Value="{StaticResource NanumRegular}" />
                 <Setter Property="FontSize" Value="13" />
-                <Setter Property="Opacity" Value="0.68" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
                 <Setter Property="TextWrapping" Value="Wrap" />
             </Style>
+            <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource NanumBold}" />
+                <Setter Property="FontSize" Value="17" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+            <!-- Theme brushes: fixed black tints made the cards invisible in the dark theme. -->
             <Style x:Key="CardStyle" TargetType="Border">
-                <Setter Property="Background" Value="#0A000000" />
-                <Setter Property="BorderBrush" Value="#22000000" />
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="CornerRadius" Value="12" />
                 <Setter Property="Padding" Value="20" />

@@ -12,7 +12,7 @@
                     IsBackButtonVisible="Collapsed"
                     IsSettingsVisible="False"
                     IsPaneToggleButtonVisible="True"
-                    OpenPaneLength="230"
+                    OpenPaneLength="220"
                     FontFamily="{StaticResource NanumRegular}"
                     SelectionChanged="MainNavigation_SelectionChanged">
         <NavigationView.MenuItems>
@@ -29,7 +29,7 @@
                 <NavigationViewItem.Icon><SymbolIcon Symbol="Repair" /></NavigationViewItem.Icon>
             </NavigationViewItem>
             <NavigationViewItem x:Name="InstallNav" Content="Install" Tag="install">
-                <NavigationViewItem.Icon><SymbolIcon Symbol="Download" /></NavigationViewItem.Icon>
+                <NavigationViewItem.Icon><SymbolIcon Symbol="Import" /></NavigationViewItem.Icon>
             </NavigationViewItem>
             <NavigationViewItem x:Name="BackupsNav" Content="Backups" Tag="backups">
                 <NavigationViewItem.Icon><SymbolIcon Symbol="Save" /></NavigationViewItem.Icon>
@@ -39,48 +39,72 @@
             </NavigationViewItem>
         </NavigationView.MenuItems>
 
-        <Grid Padding="32,24,32,28">
+        <Grid Padding="28,20,28,20">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
-                <RowDefinition Height="260" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <Grid Grid.Row="0" Margin="0,0,0,18">
+            <!-- Header -->
+            <Grid Grid.Row="0" Margin="0,0,0,14" ColumnSpacing="16">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="4">
-                    <TextBlock x:Name="AppTitleText" Text="AMD Boot Camp Driver Studio" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock x:Name="AppTitleText" Text="AMD Boot Camp Driver Studio" Style="{StaticResource PageTitleStyle}" TextTrimming="CharacterEllipsis" />
                     <TextBlock x:Name="AppSubtitleText" Text="Profile-driven driver preparation and recovery" Style="{StaticResource CaptionStyle}" />
                 </StackPanel>
-                <ComboBox x:Name="LanguagePicker" Grid.Column="1" Width="150" SelectedIndex="0"
+                <ComboBox x:Name="LanguagePicker" Grid.Column="1" MinWidth="140" VerticalAlignment="Top" SelectedIndex="0"
                           SelectionChanged="LanguagePicker_SelectionChanged">
-                <!--
                     <ComboBoxItem Content="한국어" Tag="ko-KR" />
-                -->
-                    <ComboBoxItem Content="Korean" Tag="ko-KR" />
                     <ComboBoxItem Content="English" Tag="en-US" />
                 </ComboBox>
             </Grid>
 
-            <InfoBar x:Name="StatusInfoBar" Grid.Row="1" Margin="0,0,0,16" IsOpen="False" IsClosable="True" />
+            <!-- What the app is doing right now. Shown above the page so it is visible on every page. -->
+            <Border x:Name="BusyPanel" Grid.Row="1" Style="{StaticResource CardStyle}" Padding="16,12" Margin="0,0,0,12" Visibility="Collapsed">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ProgressRing x:Name="BusyRing" Width="22" Height="22" IsActive="False" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Spacing="7" VerticalAlignment="Center">
+                        <TextBlock x:Name="BusyText" TextWrapping="Wrap" />
+                        <ProgressBar x:Name="OperationProgress" Minimum="0" Maximum="100" IsIndeterminate="True" />
+                    </StackPanel>
+                    <Button x:Name="CancelBusyButton" Grid.Column="2" Content="Cancel" VerticalAlignment="Center" Click="CancelBusyButton_Click" />
+                </Grid>
+            </Border>
 
-            <Grid Grid.Row="2">
+            <InfoBar x:Name="StatusInfoBar" Grid.Row="2" Margin="0,0,0,12" IsOpen="False" IsClosable="True" />
+
+            <Grid Grid.Row="3">
+                <!-- Overview -->
                 <ScrollViewer x:Name="OverviewView" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
-                        <TextBlock x:Name="OverviewHeading" Text="System overview" Style="{StaticResource SectionTitleStyle}" />
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBlock x:Name="OverviewHeading" Text="System overview" Style="{StaticResource SectionTitleStyle}" VerticalAlignment="Center" />
+                            <Button x:Name="RefreshStatusButton" Grid.Column="1" Content="Refresh" Click="RefreshStatusButton_Click" />
+                        </Grid>
                         <Border Style="{StaticResource CardStyle}">
                             <Grid ColumnSpacing="18">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock x:Name="DriverBasisNoticeText" Text="This profile adapts the Radeon RX 5500M driver family for the Boot Camp Radeon Pro 5500M." TextWrapping="Wrap" VerticalAlignment="Center" />
-                                <HyperlinkButton x:Name="CreatorLink" Grid.Column="1" Content="Visit creator's Tistory" NavigateUri="https://likeitit.tistory.com/209" VerticalAlignment="Center" />
+                                <StackPanel Spacing="6" VerticalAlignment="Center">
+                                    <TextBlock x:Name="GuideHeading" Text="Next step" Style="{StaticResource CaptionStyle}" />
+                                    <TextBlock x:Name="GuideText" Text="" Style="{StaticResource CardTitleStyle}" FontSize="16" />
+                                </StackPanel>
+                                <Button x:Name="GuideActionButton" Grid.Column="1" Visibility="Collapsed" Style="{StaticResource AccentButtonStyle}"
+                                        VerticalAlignment="Center" Click="GuideActionButton_Click" />
                             </Grid>
                         </Border>
-                        <Grid ColumnSpacing="16">
+                        <Grid ColumnSpacing="14">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
@@ -89,72 +113,56 @@
                             <Border Style="{StaticResource CardStyle}">
                                 <StackPanel Spacing="8">
                                     <TextBlock x:Name="GpuCardLabel" Text="Detected GPU" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="GpuNameText" Text="Checking..." FontFamily="{StaticResource NanumBold}" FontSize="17" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="GpuCodeText" Text="" Style="{StaticResource CaptionStyle}" />
+                                    <TextBlock x:Name="GpuNameText" Text="" Style="{StaticResource CardTitleStyle}" />
+                                    <TextBlock x:Name="GpuStateText" Text="" TextWrapping="Wrap" FontSize="13" />
+                                    <TextBlock x:Name="GpuCodeText" Text="" Style="{StaticResource CaptionStyle}" FontSize="12" IsTextSelectionEnabled="True" />
                                 </StackPanel>
                             </Border>
-                                    <!--
-                                    <TextBlock x:Name="GpuCardLabel" Text="Detected GPU" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="GpuNameText" Text="Checking…" FontFamily="{StaticResource NanumBold}" FontSize="17" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="GpuCodeText" Text="—" Style="{StaticResource CaptionStyle}" />
-                                </StackPanel>
-                            </Border>
-                                    -->
                             <Border Grid.Column="1" Style="{StaticResource CardStyle}">
                                 <StackPanel Spacing="8">
                                     <TextBlock x:Name="DriverCardLabel" Text="Installed driver" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="DriverVersionText" Text="Checking..." FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                    <TextBlock x:Name="DriverInfText" Text="" Style="{StaticResource CaptionStyle}" />
+                                    <TextBlock x:Name="DriverVersionText" Text="" Style="{StaticResource CardTitleStyle}" IsTextSelectionEnabled="True" />
+                                    <TextBlock x:Name="DriverMatchText" Text="" TextWrapping="Wrap" FontSize="13" />
+                                    <TextBlock x:Name="DriverInfText" Text="" Style="{StaticResource CaptionStyle}" FontSize="12" />
                                 </StackPanel>
                             </Border>
-                                    <!--
-                                    <TextBlock x:Name="DriverCardLabel" Text="Installed driver" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="DriverVersionText" Text="Checking…" FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                    <TextBlock x:Name="DriverInfText" Text="—" Style="{StaticResource CaptionStyle}" />
-                                </StackPanel>
-                            </Border>
-                                    -->
                             <Border Grid.Column="2" Style="{StaticResource CardStyle}">
                                 <StackPanel Spacing="8">
                                     <TextBlock x:Name="SecurityCardLabel" Text="Boot security" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="SecureBootText" Text="Checking..." FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                    <TextBlock x:Name="TestModeText" Text="" Style="{StaticResource CaptionStyle}" />
+                                    <TextBlock x:Name="SecureBootText" Text="" Style="{StaticResource CardTitleStyle}" />
+                                    <TextBlock x:Name="TestModeText" Text="" TextWrapping="Wrap" FontSize="13" />
                                 </StackPanel>
                             </Border>
-                                    <!--
-                                    <TextBlock x:Name="SecurityCardLabel" Text="Boot security" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="SecureBootText" Text="Checking…" FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                    <TextBlock x:Name="TestModeText" Text="—" Style="{StaticResource CaptionStyle}" />
-                                </StackPanel>
-                            </Border>
-                                    -->
                         </Grid>
+                        <TextBlock x:Name="VersionHintText" Text="" Style="{StaticResource CaptionStyle}" FontSize="12" />
                         <Border Style="{StaticResource CardStyle}">
-                            <Grid ColumnSpacing="24">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Spacing="6">
-                                    <TextBlock x:Name="ProfileStatusLabel" Text="Selected compatibility profile" Style="{StaticResource CaptionStyle}" />
-                                    <TextBlock x:Name="ProfileStatusText" Text="No profile loaded" FontFamily="{StaticResource NanumBold}" FontSize="18" />
-                                    <TextBlock x:Name="ProfileStatusDetail" Text="Profiles are validated JSON files and can be added without rebuilding the app." Style="{StaticResource CaptionStyle}" />
-                                </StackPanel>
-                                <Button x:Name="RefreshStatusButton" Grid.Column="1" Content="Refresh" Click="RefreshStatusButton_Click" VerticalAlignment="Center" />
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Name="ProfileStatusLabel" Text="Selected compatibility profile" Style="{StaticResource CaptionStyle}" />
+                                <TextBlock x:Name="ProfileStatusText" Text="" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock x:Name="ProfileSummaryText" Text="" TextWrapping="Wrap" FontSize="13" />
+                                <TextBlock x:Name="ProfileStatusDetail" Text="" Style="{StaticResource CaptionStyle}" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}">
+                            <Grid ColumnSpacing="18">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBlock x:Name="DriverBasisNoticeText" Text="" Style="{StaticResource CaptionStyle}" VerticalAlignment="Center" />
+                                <HyperlinkButton x:Name="CreatorLink" Grid.Column="1" Content="Visit creator's Tistory" NavigateUri="https://likeitit.tistory.com/209" VerticalAlignment="Center" />
                             </Grid>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
 
+                <!-- Downloads -->
                 <ScrollViewer x:Name="DownloadsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
                         <TextBlock x:Name="DownloadsHeading" Text="Official AMD downloads" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="DownloadsDescription" Text="Download a package only from the official AMD domain and verify its SHA-256 before use." Style="{StaticResource CaptionStyle}" />
+                        <TextBlock x:Name="DownloadsDescription" Text="" Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="6">
-                                <TextBlock x:Name="DetectedWindowsText" FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                <TextBlock x:Name="UnifiedPackageNoticeText" Text="AMD currently uses the same unified package URL for Windows 10 and Windows 11." Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
-                                <TextBlock x:Name="DownloadBasisNoticeText" Text="The compatibility patch is based on the Radeon RX 5500M driver family included in this package." Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DetectedWindowsText" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock x:Name="UnifiedPackageNoticeText" Text="" Style="{StaticResource CaptionStyle}" />
+                                <TextBlock x:Name="DownloadBasisNoticeText" Text="" Style="{StaticResource CaptionStyle}" />
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource CardStyle}">
@@ -167,14 +175,14 @@
                                 </Grid>
                             </StackPanel>
                         </Border>
-                        <ListView x:Name="DriverVersionList" SelectionMode="None">
-                            <ListView.ItemTemplate>
+                        <ItemsControl x:Name="DriverVersionList" IsTabStop="False">
+                            <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Style="{StaticResource CardStyle}" Margin="0,0,0,10" MinWidth="760">
+                                    <Border Style="{StaticResource CardStyle}" Margin="0,0,0,10">
                                         <Grid ColumnSpacing="18">
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                             <StackPanel Spacing="5">
-                                                <TextBlock Text="{Binding DownloadDisplayName}" FontFamily="{StaticResource NanumBold}" FontSize="17" />
+                                                <TextBlock Text="{Binding DownloadDisplayName}" Style="{StaticResource CardTitleStyle}" />
                                                 <TextBlock Text="{Binding DriverVersion}" Style="{StaticResource CaptionStyle}" />
                                                 <TextBlock Text="{Binding WindowsCompatibilityText}" Style="{StaticResource CaptionStyle}" />
                                                 <TextBlock Text="{Binding InstallerFileName}" Style="{StaticResource CaptionStyle}" />
@@ -186,14 +194,14 @@
                                         </Grid>
                                     </Border>
                                 </DataTemplate>
-                            </ListView.ItemTemplate>
-                        </ListView>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="10">
                                 <TextBlock x:Name="DownloadResultLabel" Text="Downloaded installer" Style="{StaticResource CaptionStyle}" />
-                                <TextBlock x:Name="LastDownloadedText" Text="Not downloaded" TextWrapping="Wrap" FontFamily="{StaticResource NanumBold}" />
+                                <TextBlock x:Name="LastDownloadedText" Text="" TextWrapping="Wrap" FontFamily="{StaticResource NanumBold}" IsTextSelectionEnabled="True" />
                                 <ProgressBar x:Name="DownloadProgressBar" Minimum="0" Maximum="100" Height="8" />
-                                <TextBlock x:Name="DownloadProgressText" Text="Waiting to download" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DownloadProgressText" Text="" Style="{StaticResource CaptionStyle}" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="BrowseDownloadedInstallerButton" Content="Choose installer file" Click="BrowseDownloadedInstallerButton_Click" />
                                     <Button x:Name="RunDownloadedInstallerButton" Content="Run AMD extractor" Click="RunDownloadedInstallerButton_Click" />
@@ -204,15 +212,16 @@
                     </StackPanel>
                 </ScrollViewer>
 
+                <!-- Package -->
                 <ScrollViewer x:Name="PackageView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
                         <TextBlock x:Name="PackageHeading" Text="Package verification" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="PackageDescription" Text="Choose an official AMD extraction folder. Exact SHA-256 and hardware checks run before any modification." Style="{StaticResource CaptionStyle}" />
+                        <TextBlock x:Name="PackageDescription" Text="" Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="14">
                                 <TextBlock x:Name="ProfilePickerLabel" Text="Driver profile" Style="{StaticResource CaptionStyle}" />
                                 <ComboBox x:Name="ProfilePicker" HorizontalAlignment="Stretch" SelectionChanged="ProfilePicker_SelectionChanged" />
-                                <TextBlock x:Name="PackageProfileModeText" Text="Selected install mode" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="PackageProfileModeText" Text="" Style="{StaticResource CaptionStyle}" />
                                 <TextBlock x:Name="SourceFolderLabel" Text="Official AMD extraction folder" Style="{StaticResource CaptionStyle}" />
                                 <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
@@ -220,10 +229,10 @@
                                     <Button x:Name="BrowseSourceButton" Grid.Column="1" Content="Browse" Click="BrowseSourceButton_Click" />
                                 </Grid>
                                 <StackPanel x:Name="AdditionalSourcePanel" Visibility="Collapsed" Spacing="8">
-                                    <TextBlock x:Name="AdditionalSourceLabel" Text="Additional official AMD package" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="AdditionalSourceLabel" Text="" Style="{StaticResource CaptionStyle}" />
                                     <Grid ColumnSpacing="10">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                        <TextBox x:Name="AdditionalSourcePathBox" PlaceholderText="Select the original 25.2.1 extraction folder" />
+                                        <TextBox x:Name="AdditionalSourcePathBox" />
                                         <Button x:Name="BrowseAdditionalSourceButton" Grid.Column="1" Content="Browse" Click="BrowseAdditionalSourceButton_Click" />
                                     </Grid>
                                 </StackPanel>
@@ -233,27 +242,29 @@
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="6">
                                 <TextBlock x:Name="AuditResultLabel" Text="Verification result" Style="{StaticResource CaptionStyle}" />
-                                <TextBlock x:Name="AuditResultText" Text="Not verified" FontFamily="{StaticResource NanumBold}" FontSize="17" TextWrapping="Wrap" />
-                                <TextBlock x:Name="AuditDetailText" Text="" Style="{StaticResource CaptionStyle}" />
-                                <!--
-                                <TextBlock x:Name="AuditDetailText" Text="—" Style="{StaticResource CaptionStyle}" />
-                                -->
+                                <TextBlock x:Name="AuditResultText" Text="" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock x:Name="AuditDetailText" Text="" Style="{StaticResource CaptionStyle}" IsTextSelectionEnabled="True" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
 
+                <!-- Prepare -->
                 <ScrollViewer x:Name="PrepareView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
                         <TextBlock x:Name="PrepareHeading" Text="Prepare patched package" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="PrepareDescription" Text="The source is copied, patched through the selected profile, cataloged, and locally signed. The original package is never modified." Style="{StaticResource CaptionStyle}" />
+                        <TextBlock x:Name="PrepareDescription" Text="" Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="14">
-                                <TextBlock x:Name="PrepareProfileModeText" Text="Selected install mode" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="PrepareProfileModeText" Text="" Style="{StaticResource CaptionStyle}" />
                                 <TextBlock x:Name="OutputFolderLabel" Text="Output folder" Style="{StaticResource CaptionStyle}" />
-                                <TextBox x:Name="OutputPathBox" Text="C:\AMD\BootCampDriverStudio\Prepared\AMD-25.2.1-Pro5500M" />
-                                <CheckBox x:Name="SecurityConsentCheck">
-                                    <TextBlock x:Name="SecurityConsentText" Text="I understand that this adds a locally trusted certificate and requires Windows test-signing mode." TextWrapping="Wrap" />
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <TextBox x:Name="OutputPathBox" />
+                                    <Button x:Name="BrowseOutputButton" Grid.Column="1" Content="Browse" Click="BrowseOutputButton_Click" />
+                                </Grid>
+                                <CheckBox x:Name="SecurityConsentCheck" Click="SecurityConsentCheck_Click">
+                                    <TextBlock x:Name="SecurityConsentText" Text="" TextWrapping="Wrap" FontFamily="{StaticResource NanumRegular}" />
                                 </CheckBox>
                                 <Button x:Name="PrepareButton" Content="Prepare and sign package" HorizontalAlignment="Left" Style="{StaticResource AccentButtonStyle}" Click="PrepareButton_Click" />
                             </StackPanel>
@@ -261,117 +272,133 @@
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="6">
                                 <TextBlock x:Name="PreparedPackageLabel" Text="Prepared package" Style="{StaticResource CaptionStyle}" />
-                                <TextBlock x:Name="PreparedRootText" Text="Not prepared" FontFamily="{StaticResource NanumBold}" FontSize="17" TextWrapping="Wrap" />
+                                <TextBlock x:Name="PreparedRootText" Text="" Style="{StaticResource CardTitleStyle}" IsTextSelectionEnabled="True" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
 
+                <!-- Install -->
                 <ScrollViewer x:Name="InstallView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
                         <TextBlock x:Name="InstallHeading" Text="Install and protect" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="InstallDescription" Text="A backup is created before the active graphics driver is replaced." Style="{StaticResource CaptionStyle}" />
+                        <TextBlock x:Name="InstallDescription" Text="" Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
-                            <StackPanel Spacing="14">
-                                <TextBlock x:Name="InstallProfilePickerLabel" Text="Install profile" Style="{StaticResource CaptionStyle}" />
-                                <ListView x:Name="InstallProfilePicker" Visibility="Collapsed" SelectionMode="Single" SelectionChanged="InstallProfilePicker_SelectionChanged">
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,8" MinWidth="760">
-                                                <StackPanel Spacing="5">
-                                                    <TextBlock Text="{Binding InstallModeTitle}" FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                                    <TextBlock Text="{Binding InstallModeDescription}" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
-                                                    <TextBlock Text="{Binding DisplayName}" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
-                                <TextBlock x:Name="InstallProfileModeText" Text="Selected install mode" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
-                                <ToggleSwitch x:Name="BlockWindowsUpdateToggle" Header="Block driver updates through Windows Update" IsOn="True" />
-                                <ToggleSwitch x:Name="SuppressAdrenalinToggle" Header="Disable Adrenalin update checks and alerts" IsOn="True" />
-                                <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <Button x:Name="EnableTestModeButton" Content="Enable test-signing mode" Click="EnableTestModeButton_Click" />
-                                    <Button x:Name="DisableTestModeButton" Content="Disable test-signing mode" Click="DisableTestModeButton_Click" />
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="InstallPreparedLabel" Text="Package to install" Style="{StaticResource CaptionStyle}" />
+                                <TextBlock x:Name="InstallPreparedText" Text="" Style="{StaticResource CardTitleStyle}" FontSize="15" IsTextSelectionEnabled="True" />
+                                <TextBlock x:Name="InstallProfileModeText" Text="" Style="{StaticResource CaptionStyle}" />
+                                <TextBlock x:Name="InstallWhatHappensText" Text="" TextWrapping="Wrap" FontSize="13" />
+                                <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,4,0,0">
                                     <Button x:Name="InstallButton" Content="Backup and install" Style="{StaticResource AccentButtonStyle}" Click="InstallButton_Click" />
                                     <Button x:Name="RestartButton" Content="Restart" Click="RestartButton_Click" />
                                 </StackPanel>
                             </StackPanel>
                         </Border>
-                    </StackPanel>
-                </ScrollViewer>
-
-                <ScrollViewer x:Name="BackupsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
-                        <TextBlock x:Name="BackupsHeading" Text="Driver backups" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="BackupsDescription" Text="Restore a previously exported signed driver if the patched package fails." Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
-                            <StackPanel Spacing="12">
-                                <ListView x:Name="BackupList" MinHeight="260" SelectionMode="Single" />
+                            <StackPanel Spacing="10">
+                                <ToggleSwitch x:Name="BlockWindowsUpdateToggle" Header="Block driver updates through Windows Update" IsOn="True" Toggled="UpdateToggle_Toggled" />
+                                <ToggleSwitch x:Name="SuppressAdrenalinToggle" Header="Disable Adrenalin update checks and alerts" IsOn="True" Toggled="UpdateToggle_Toggled" />
+                                <TextBlock x:Name="InstallUpdatesNoteText" Text="" Style="{StaticResource CaptionStyle}" />
+                            </StackPanel>
+                        </Border>
+                        <!-- Only shown for profiles that need test signing, or while it is still switched on. -->
+                        <Border x:Name="TestSigningCard" Style="{StaticResource CardStyle}" Visibility="Collapsed">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="TestSigningLabel" Text="Windows test-signing mode" Style="{StaticResource CardTitleStyle}" FontSize="15" />
+                                <TextBlock x:Name="TestSigningStateText" Text="" Style="{StaticResource CaptionStyle}" />
                                 <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <Button x:Name="RefreshBackupsButton" Content="Refresh backups" Click="RefreshBackupsButton_Click" />
-                                    <Button x:Name="OpenBackupFolderButton" Content="Open backup folder" Click="OpenBackupFolderButton_Click" />
-                                    <Button x:Name="RestoreBackupButton" Content="Restore selected backup" Style="{StaticResource AccentButtonStyle}" Click="RestoreBackupButton_Click" />
+                                    <Button x:Name="EnableTestModeButton" Content="Enable test-signing mode" Click="EnableTestModeButton_Click" />
+                                    <Button x:Name="DisableTestModeButton" Content="Disable test-signing mode" Click="DisableTestModeButton_Click" />
                                 </StackPanel>
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
 
-                <ScrollViewer x:Name="SettingsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="18">
-                        <TextBlock x:Name="SettingsHeading" Text="Settings" Style="{StaticResource SectionTitleStyle}" />
-                        <TextBlock x:Name="SettingsDescription" Text="Choose the interface language and recommended defaults." Style="{StaticResource CaptionStyle}" />
+                <!-- Backups -->
+                <ScrollViewer x:Name="BackupsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
+                        <TextBlock x:Name="BackupsHeading" Text="Driver backups" Style="{StaticResource SectionTitleStyle}" />
+                        <TextBlock x:Name="BackupsDescription" Text="" Style="{StaticResource CaptionStyle}" />
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="12">
-                                <TextBlock x:Name="SettingsLanguageLabel" Text="Interface language" Style="{StaticResource CaptionStyle}" />
-                                <ComboBox x:Name="SettingsLanguagePicker" Width="240" HorizontalAlignment="Left"
-                                          SelectionChanged="SettingsLanguagePicker_SelectionChanged">
-                                    <!--
-                                    <ComboBoxItem Content="한국어" Tag="ko-KR" />
-                                    <ComboBoxItem Content="English" Tag="en-US" />
-                                </ComboBox>
-                                    -->
-                                    <ComboBoxItem Content="Korean" Tag="ko-KR" />
-                                    <ComboBoxItem Content="English" Tag="en-US" />
-                                </ComboBox>
-                                <ToggleSwitch x:Name="SettingsBlockWindowsUpdateToggle" Header="Block driver updates through Windows Update" IsOn="True" />
-                                <ToggleSwitch x:Name="SettingsSuppressAdrenalinToggle" Header="Disable Adrenalin update checks and alerts" IsOn="True" />
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="SaveSettingsButton" Content="Save settings" Click="SaveSettingsButton_Click" />
-                                    <Button x:Name="ApplyDefaultsButton" Content="Apply recommended defaults" Style="{StaticResource AccentButtonStyle}" Click="ApplyDefaultsButton_Click" />
+                                <TextBlock x:Name="BackupsEmptyText" Text="" Style="{StaticResource CaptionStyle}" Visibility="Collapsed" />
+                                <ListView x:Name="BackupList" MaxHeight="320" SelectionMode="Single" SelectionChanged="BackupList_SelectionChanged">
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Padding="0,8" Spacing="3">
+                                                <TextBlock Text="{Binding Title}" FontFamily="{StaticResource NanumBold}" TextWrapping="Wrap" />
+                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource CaptionStyle}" FontSize="12" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="RestoreBackupButton" Content="Restore selected backup" Style="{StaticResource AccentButtonStyle}" Click="RestoreBackupButton_Click" />
+                                    <Button x:Name="RefreshBackupsButton" Content="Refresh backups" Click="RefreshBackupsButton_Click" />
+                                    <Button x:Name="OpenBackupFolderButton" Content="Open backup folder" Click="OpenBackupFolderButton_Click" />
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- Settings -->
+                <ScrollViewer x:Name="SettingsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="16" Margin="0,0,14,0">
+                        <TextBlock x:Name="SettingsHeading" Text="Settings" Style="{StaticResource SectionTitleStyle}" />
+                        <TextBlock x:Name="SettingsDescription" Text="" Style="{StaticResource CaptionStyle}" />
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="SettingsUpdatesLabel" Text="Update blocking" Style="{StaticResource CardTitleStyle}" />
+                                <ToggleSwitch x:Name="SettingsBlockWindowsUpdateToggle" Header="Block driver updates through Windows Update" IsOn="True" Toggled="UpdateToggle_Toggled" />
+                                <ToggleSwitch x:Name="SettingsSuppressAdrenalinToggle" Header="Disable Adrenalin update checks and alerts" IsOn="True" Toggled="UpdateToggle_Toggled" />
+                                <TextBlock x:Name="SettingsUpdatesDetail" Text="" Style="{StaticResource CaptionStyle}" />
+                                <Button x:Name="ApplyDefaultsButton" Content="Apply now" HorizontalAlignment="Left" Click="ApplyDefaultsButton_Click" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="CertificateLabel" Text="Local signing certificate" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock x:Name="CertificateStateText" Text="" TextWrapping="Wrap" />
+                                <TextBlock x:Name="CertificateDetailText" Text="" Style="{StaticResource CaptionStyle}" />
+                                <Button x:Name="RemoveCertificateButton" Content="Remove certificate" HorizontalAlignment="Left" Click="RemoveCertificateButton_Click" />
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="8">
-                                <TextBlock x:Name="SetupGuideLabel" Text="Initial setup" FontFamily="{StaticResource NanumBold}" FontSize="17" />
-                                <TextBlock x:Name="SetupGuideText" Text="Download the verified package, run the AMD extractor, detect C:\AMD, then verify and prepare the package." Style="{StaticResource CaptionStyle}" />
+                                <TextBlock x:Name="SetupGuideLabel" Text="Initial setup" Style="{StaticResource CardTitleStyle}" />
+                                <TextBlock x:Name="SetupGuideText" Text="" Style="{StaticResource CaptionStyle}" LineHeight="22" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
             </Grid>
 
-            <Border Grid.Row="3" Style="{StaticResource CardStyle}" Margin="0,16,0,0" Padding="14,10">
+            <!-- Log -->
+            <Border Grid.Row="4" Style="{StaticResource CardStyle}" Margin="0,14,0,0" Padding="14,10">
                 <Grid>
-                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                    <Grid Margin="0,0,0,7">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <TextBlock x:Name="LogsHeading" Text="Operation log" FontFamily="{StaticResource NanumBold}" FontSize="15" />
-                        <TextBlock x:Name="LogsDescription" Grid.Column="1" Margin="12,2,0,0" Text="Detailed audit, patch, signing, and installation events." Style="{StaticResource CaptionStyle}" />
-                        <Button x:Name="ClearLogButton" Grid.Column="2" Content="Clear log" Padding="12,5" Click="ClearLogButton_Click" />
+                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="LogsHeading" Text="Operation log" FontFamily="{StaticResource NanumBold}" FontSize="15" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LogsDescription" Grid.Column="1" Margin="6,0,0,0" Text="" Style="{StaticResource CaptionStyle}"
+                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <Button x:Name="OpenLogFolderButton" Grid.Column="2" Content="Open log folder" Padding="12,5" Click="OpenLogFolderButton_Click" />
+                        <Button x:Name="ClearLogButton" Grid.Column="3" Content="Clear view" Padding="12,5" Click="ClearLogButton_Click" />
+                        <Button x:Name="ToggleLogButton" Grid.Column="4" Content="Collapse" Padding="12,5" Click="ToggleLogButton_Click" />
                     </Grid>
-                    <TextBox x:Name="LogTextBox" Grid.Row="1" FontFamily="Consolas" FontSize="11" IsReadOnly="True" AcceptsReturn="True"
+                    <TextBox x:Name="LogTextBox" Grid.Row="1" Height="180" Margin="0,8,0,0" FontFamily="Consolas" FontSize="11" IsReadOnly="True" AcceptsReturn="True"
                              TextWrapping="NoWrap" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto" />
                 </Grid>
             </Border>
-
-            <Grid Grid.Row="4" Margin="0,10,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <ProgressBar x:Name="OperationProgress" Height="4" Minimum="0" Maximum="100" Visibility="Collapsed" />
-                <ProgressRing x:Name="BusyRing" Grid.Column="1" Width="28" Height="28" IsActive="False" />
-            </Grid>
         </Grid>
     </NavigationView>
 </Window>

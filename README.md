@@ -1,6 +1,6 @@
 <img width="1741" height="972" alt="스크린샷 2026-06-23 202959" src="https://github.com/user-attachments/assets/879d88b5-d19f-4f8d-a515-ec1a1a76ae43" />
 
-# Mac AMD GPU BootCamp Driver Studio Release 1.1.0 — 25.2.1 Anchor Only
+# Mac AMD GPU BootCamp Driver Studio Release 1.1.1 — 25.2.1 Anchor Only
 
 AMD Boot Camp Driver Studio is an unofficial utility that prepares, verifies, locally signs, installs, backs up, and restores a compatible AMD driver package for the Radeon Pro 5500M found in the 2019 16-inch MacBook Pro.
 
@@ -96,8 +96,9 @@ The application is designed to work best from a clean Windows installation where
 4. Select **Detect extracted package**.
 5. Verify the detected package.
 6. Prepare the driver package.
-7. Install the prepared driver.
-8. Restart Windows if required and confirm that Device Manager reports no error code.
+7. Save your work in other apps, then install the prepared driver. The app closes and a separate progress window shows each step and the live log. The current driver is backed up and the new package is copied into the Windows driver store first; only then is the display driver swapped.
+8. At the moment of the swap the screen may flicker or appear frozen (the mouse pointer stops too). Do not press the power button: if the display adapter is not running when the installation ends, the progress window restarts Windows by itself after a 10-second countdown, closing open programs without asking. If the screen keeps working, use the Restart now button instead.
+9. Open the app again after the restart. It compares the installed driver with the profile and reports the result. An error code shown right after the driver swap (typically Code 43) normally clears with the restart; if it does not, restore the previous driver from the Backups page.
 
 ## AMD Driver Download
 
@@ -129,7 +130,7 @@ Use the **Backups** page to:
 
 * Refresh available backups
 * Open the selected backup folder
-* Restore a previously exported driver
+* Restore a previously exported driver (runs in the same progress window as an installation and also needs a restart)
 
 On a clean Windows installation using the Microsoft Basic Display Adapter, no OEM driver is deleted or backed up.
 

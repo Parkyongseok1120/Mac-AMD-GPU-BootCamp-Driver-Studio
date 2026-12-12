@@ -7,6 +7,10 @@ namespace AMD.BootCamp.WinUI.Services;
 
 public sealed class PackageService
 {
+    /// <summary>Written into every folder this app prepares; marks the folder as safe to replace.</summary>
+    public const string ManifestFileName = "BootCampStudio.manifest.json";
+    private const string InProgressMarker = ".bootcampstudio-preparing";
+
     private readonly AppLogger _log;
     private readonly PowerShellBridge _bridge;
 
@@ -73,6 +77,10 @@ public sealed class PackageService
         return results;
     }
 
+    /// <summary>
+    /// Finds folders below the search roots that contain the profile's INF. This walks the disk;
+    /// call it from a background thread.
+    /// </summary>
     public IReadOnlyList<string> DiscoverPackageRoots(DriverProfile profile, IEnumerable<string> searchRoots)
     {
         var matches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -84,13 +92,25 @@ public sealed class PackageService
             foreach (var candidate in profile.PackageRootCandidates)
             {
                 var direct = Path.GetFullPath(Path.Combine(root, candidate.Replace('/', Path.DirectorySeparatorChar)));
-                if (File.Exists(Path.Combine(direct, profile.InfName))) matches.Add(direct);
+                if (File.Exists(Path.Combine(direct, profile.InfName)) && !IsPreparedOutput(direct)) matches.Add(direct);
             }
 
             try
             {
-                foreach (var inf in Directory.EnumerateFiles(root, profile.InfName, SearchOption.AllDirectories))
-                    matches.Add(Path.GetDirectoryName(inf)!);
+                // Inaccessible folders are skipped one by one instead of ending the whole search,
+                // and folders this app prepared are not offered as an original package.
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    MaxRecursionDepth = 12,
+                    AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint
+                };
+                foreach (var inf in Directory.EnumerateFiles(root, profile.InfName, options))
+                {
+                    var folder = Path.GetDirectoryName(inf)!;
+                    if (!IsPreparedOutput(folder)) matches.Add(folder);
+                }
             }
             catch (UnauthorizedAccessException ex)
             {
@@ -104,12 +124,17 @@ public sealed class PackageService
         return matches.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    private static bool IsPreparedOutput(string folder) =>
+        File.Exists(Path.Combine(folder, ManifestFileName)) || File.Exists(Path.Combine(folder, InProgressMarker));
+
+    /// <param name="stage">Receives "copy", "patch" and "sign" as each phase starts.</param>
     public async Task<PrepareResult> PrepareAsync(
         PackageAuditResult audit,
         string requestedDestination,
         IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
-        => await PrepareCoreAsync(audit, requestedDestination, progress, signPackage: true, cancellationToken);
+        CancellationToken cancellationToken = default,
+        IProgress<string>? stage = null)
+        => await PrepareCoreAsync(audit, requestedDestination, progress, signPackage: true, cancellationToken, stage);
 
     public async Task<PrepareResult> PrepareUnsignedForValidationAsync(
         PackageAuditResult audit,
@@ -123,11 +148,37 @@ public sealed class PackageService
         string requestedDestination,
         IProgress<double>? progress,
         bool signPackage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<string>? stage = null)
     {
         if (!audit.IsValid) throw new InvalidOperationException("The source package has not passed verification.");
-        var destination = GetUniqueDestination(requestedDestination);
+        if (string.IsNullOrWhiteSpace(requestedDestination)) throw new ArgumentException("Choose an output folder.");
+        var destination = ResolveDestination(requestedDestination, audit.PackageRoot);
+        try
+        {
+            return await PrepareIntoAsync(audit, destination, progress, signPackage, cancellationToken, stage);
+        }
+        catch
+        {
+            // A half-copied or unsigned folder is of no use and is close to 2 GB: do not leave it behind.
+            TryDeleteDirectory(destination);
+            throw;
+        }
+    }
+
+    private async Task<PrepareResult> PrepareIntoAsync(
+        PackageAuditResult audit,
+        string destination,
+        IProgress<double>? progress,
+        bool signPackage,
+        CancellationToken cancellationToken,
+        IProgress<string>? stage)
+    {
+        stage?.Report("copy");
         _log.Info($"Copying package to {destination}");
+        Directory.CreateDirectory(destination);
+        var marker = Path.Combine(destination, InProgressMarker);
+        await File.WriteAllTextAsync(marker, DateTimeOffset.Now.ToString("O"), cancellationToken);
         await CopyDirectoryAsync(audit.PackageRoot, destination, progress, cancellationToken);
 
         foreach (var copy in audit.Profile.SourceFileCopies)
@@ -145,6 +196,7 @@ public sealed class PackageService
             _log.Info($"Copied original file from {copy.SourceId}/{copy.SourcePath} to {copy.DestinationPath}");
         }
 
+        stage?.Report("patch");
         await Task.Run(() =>
         {
             for (var i = 0; i < audit.Profile.Patches.Count; i++)
@@ -165,10 +217,10 @@ public sealed class PackageService
 
         await ValidateRuntimeFileAssertionsAsync(audit.Profile, destination, cancellationToken);
 
-        var manifestPath = Path.Combine(destination, "BootCampStudio.manifest.json");
+        var manifestPath = Path.Combine(destination, ManifestFileName);
         var manifest = new
         {
-            ToolVersion = "1.1.0",
+            ToolVersion = "1.1.1",
             ProfileId = audit.Profile.Id,
             audit.Profile.MarketingVersion,
             audit.Profile.PackageVersion,
@@ -184,9 +236,13 @@ public sealed class PackageService
         await File.WriteAllTextAsync(manifestPath,
             JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
 
+        // The marker must be gone before the catalog is built: the catalog lists every file.
+        File.Delete(marker);
+
         var thumbprint = string.Empty;
         if (signPackage)
         {
+            stage?.Report("sign");
             progress?.Report(0.86);
             var signArgs = new List<string>
             {
@@ -209,6 +265,9 @@ public sealed class PackageService
 
     public async Task ValidatePreparedAsync(DriverProfile profile, string root, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            throw new DirectoryNotFoundException($"Prepared package folder not found: {root}");
+
         // When KernelDriverModified is true, Authenticode signing intentionally changes the kernel
         // binary after patching, so its hash is excluded here and the PowerShell bridge verifies
         // the resulting signature instead. When KernelDriverModified is false, the kernel has no
@@ -371,11 +430,50 @@ public sealed class PackageService
         return Convert.ToHexString(hash);
     }
 
-    private static string GetUniqueDestination(string requested)
+    /// <summary>
+    /// A folder this app prepared earlier (it carries the manifest) is replaced, so repeated runs
+    /// do not pile up multi-gigabyte copies. Any other non-empty folder is left alone and a
+    /// timestamped sibling is used instead.
+    /// </summary>
+    private string ResolveDestination(string requested, string sourceRoot)
     {
-        var full = Path.GetFullPath(requested);
-        if (!Directory.Exists(full)) return full;
-        return $"{full}-{DateTime.Now:yyyyMMdd-HHmmss}";
+        var full = Path.GetFullPath(requested).TrimEnd(Path.DirectorySeparatorChar);
+        var source = Path.GetFullPath(sourceRoot).TrimEnd(Path.DirectorySeparatorChar);
+        if (source.Equals(full, StringComparison.OrdinalIgnoreCase) ||
+            source.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            full.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("The output folder must be outside the original AMD package folder.");
+        }
+
+        if (!Directory.Exists(full) || !Directory.EnumerateFileSystemEntries(full).Any()) return full;
+        if (!IsPreparedOutput(full)) return $"{full}-{DateTime.Now:yyyyMMdd-HHmmss}";
+
+        _log.Info($"Replacing the previously prepared package at {full}");
+        DeleteDirectory(full);
+        return full;
+    }
+
+    private static void DeleteDirectory(string path)
+    {
+        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            var attributes = File.GetAttributes(file);
+            if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+        }
+        Directory.Delete(path, recursive: true);
+    }
+
+    private void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) DeleteDirectory(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Warning($"The incomplete output folder could not be removed ({path}): {ex.Message}");
+        }
     }
 
     private static async Task CopyDirectoryAsync(

@@ -92,6 +92,8 @@ public sealed class AppSettings
     public string PreparedFolder { get; set; } = string.Empty;
     public string PreparedProfileId { get; set; } = string.Empty;
     public string LastDownloadedInstaller { get; set; } = string.Empty;
+    public bool SecurityConsentAccepted { get; set; }
+    public bool LogPanelExpanded { get; set; } = true;
     public Dictionary<string, string> AdditionalSourceFolders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 

@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('Status','EnableTestSigning','DisableTestSigning','ConfigureDefaults','Install','Restore')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('Status','EnableTestSigning','DisableTestSigning','ConfigureDefaults','Install','Restore','RemoveCertificate')][string]$Action,
     [Parameter(Mandatory = $true)][string]$ProfilePath,
     [string]$PackageRoot,
     [string]$BackupFolder,
@@ -7,22 +7,155 @@ param(
     [string]$SuppressAdrenalin = 'true'
 )
 
+# NOTE: Windows PowerShell 5.1 reads a script without a byte-order mark as ANSI.
+# Keep this file pure ASCII.
+
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+$utf8NoBom = New-Object Text.UTF8Encoding($false)
 $profile = Get-Content -LiteralPath $ProfilePath -Raw -Encoding UTF8 | ConvertFrom-Json
 $hardwareId = [string]$profile.supportedHardwareIds[0]
 $script:classNative = $null
 $script:classPath = $null
+$script:updateSuppressNames = @('Notify_DriverUpdate_hide', 'driverupdate_ui_component_na', 'driverupdate_runtime_component_na')
+$script:devicePropertyKeys = @(
+    'DEVPKEY_Device_DriverVersion', 'DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_Driver',
+    'DEVPKEY_Device_Service', 'DEVPKEY_Device_ProblemCode', 'DEVPKEY_Device_ProblemStatus',
+    'DEVPKEY_Device_DriverDate', 'DEVPKEY_Device_DriverProvider', 'DEVPKEY_Device_IsRebootRequired')
+
+# Problem codes that a restart cannot fix: not configured (1), reinstall (18),
+# no driver (28), driver failed to load (39), blocked (48), unsigned (52).
+$script:fatalProblemCodes = @(1, 18, 28, 39, 48, 52)
+
+# Progress and result lines go straight to stdout (never the pipeline) so they
+# are flushed immediately and cannot leak into a function's return value.
+function Write-Line([string]$Text) { [Console]::Out.WriteLine($Text) }
+function Write-Step([string]$Id) { Write-Line "STEP=$Id" }
+
+trap {
+    $message = ([string]$_.Exception.Message) -replace '\s*[\r\n]+\s*', ' '
+    [Console]::Out.WriteLine("ERROR=$message")
+    [Console]::Error.WriteLine($message)
+    exit 1
+}
+
+# Runs a console tool, relays everything it prints and returns its exit code.
+# A bare `tool 2>&1` under $ErrorActionPreference = 'Stop' turns the first
+# stderr line into a terminating error (reg.exe even prints its success text
+# to stderr), so the preference is relaxed for the duration of the call.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int[]]$SuccessCodes = @(0),
+        [string]$Operation = ''
+    )
+    $label = if ([string]::IsNullOrWhiteSpace($Operation)) { $FilePath } else { $Operation }
+    Write-Line ("> {0} {1}" -f $FilePath, ($Arguments -join ' '))
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $lines = @()
+    $code = -1
+    try {
+        $lines = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    $script:lastNativeOutput = $lines
+    foreach ($line in $lines) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Line ('  | ' + $line.TrimEnd()) }
+    }
+    Write-Line ("  = exit code {0}" -f $code)
+    if ($SuccessCodes -notcontains $code) { throw "$label failed with exit code $code." }
+    return $code
+}
+
+# pnputil exit codes that mean "done": 0, 3010 (restart needed) and 259 (nothing
+# left to do, the package is already in the store or already on the device).
+$script:pnputilDone = @(0, 259, 3010)
+$script:lastNativeOutput = @()
+
+# Copies a driver package into the Windows driver store WITHOUT touching any
+# device and returns the name Windows published it under (oemNN.inf). The name
+# is taken from the tool's output by pattern, so it works in any display language.
+function Add-DriverPackage([string]$InfPath, [string]$Operation) {
+    $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/add-driver', $InfPath) `
+        -SuccessCodes $script:pnputilDone -Operation $Operation
+    $published = ''
+    foreach ($line in $script:lastNativeOutput) {
+        # The published name is the last one printed; the first line names the source file.
+        if ([string]$line -match '(oem\d+\.inf)\s*$') { $published = $Matches[1].ToLowerInvariant() }
+    }
+    return $published
+}
+
+# True when the device runs the package that was just staged. The version alone
+# is not enough: a package prepared again carries the same version under a
+# different published name.
+function Test-DriverBound($Gpu, [string]$ExpectedVersion, [string]$ExpectedInf) {
+    if (-not $Gpu) { return $false }
+    if ([string](Get-CurrentDriverVersion $Gpu) -ne $ExpectedVersion) { return $false }
+    if ([string]::IsNullOrWhiteSpace($ExpectedInf)) { return $true }
+    return ([string](Get-CurrentInf $Gpu)) -eq $ExpectedInf
+}
+
+# Published names are reused once a package is deleted, so a package is
+# identified by the content of its INF before anything is deleted by name.
+function Get-InfFingerprint([string]$PublishedName) {
+    if ([string]::IsNullOrWhiteSpace($PublishedName)) { return '' }
+    $infPath = Join-Path $env:SystemRoot "INF\$PublishedName"
+    if (-not (Test-Path -LiteralPath $infPath)) { return '' }
+    try { return [string](Get-FileHash -LiteralPath $infPath -Algorithm SHA256).Hash } catch { return '' }
+}
+
+# Deletes a package that no device uses any more. Never forced: Windows refuses
+# when a device still depends on it, and that refusal is respected.
+function Remove-UnusedDriverPackage([string]$PublishedName, [string]$Fingerprint, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($PublishedName) -or [string]::IsNullOrWhiteSpace($Fingerprint)) { return }
+    if ((Get-InfFingerprint $PublishedName) -ne $Fingerprint) {
+        Write-Line "$Label=AlreadyGone:$PublishedName"
+        return
+    }
+    try {
+        $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/delete-driver', $PublishedName) -Operation 'Unused driver package removal'
+        Write-Line "$Label=Removed:$PublishedName"
+    } catch {
+        Write-Line "$Label=Kept:$PublishedName"
+    }
+}
 
 function Get-Gpu {
+    # Fast path: one filtered CIM query plus one batched property read.
     try {
-        $gpu = Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
-            Where-Object { $_.PNPDeviceID -like ($hardwareId + '*') } |
+        $filter = "PNPDeviceID LIKE '" + ($hardwareId -replace '\\', '\\') + "%'"
+        $entity = Get-CimInstance -ClassName Win32_PnPEntity -Filter $filter -ErrorAction Stop |
+            Sort-Object { -not $_.Present } |
             Select-Object -First 1
-        if ($gpu) { return $gpu }
+        if ($entity) {
+            $gpu = [pscustomobject]@{
+                PNPDeviceID = [string]$entity.PNPDeviceID
+                Name = [string]$entity.Name
+                ConfigManagerErrorCode = [uint32]$entity.ConfigManagerErrorCode
+                Properties = @{}
+                PropertiesLoaded = $false
+            }
+            try {
+                $result = Invoke-CimMethod -InputObject $entity -MethodName GetDeviceProperties `
+                    -Arguments @{ devicePropertyKeys = [string[]]$script:devicePropertyKeys } -ErrorAction Stop
+                foreach ($property in $result.deviceProperties) {
+                    if ($null -ne $property.Data) { $gpu.Properties[[string]$property.KeyName] = $property.Data }
+                }
+                $gpu.PropertiesLoaded = $true
+            } catch {
+                # The per-property fallbacks below still work.
+            }
+            return $gpu
+        }
     } catch {
-        # Some hardened systems block broad CIM enumeration even though the
-        # device-specific PnP cmdlets remain available.
+        # Some hardened systems block CIM even though the device-specific PnP
+        # cmdlets remain available.
     }
 
     try {
@@ -38,6 +171,8 @@ function Get-Gpu {
                 PNPDeviceID = [string]$pnp.InstanceId
                 Name = [string]$pnp.FriendlyName
                 ConfigManagerErrorCode = $problem
+                Properties = @{}
+                PropertiesLoaded = $false
             }
         }
     } catch {
@@ -61,6 +196,8 @@ function Get-Gpu {
         PNPDeviceID = "PCI\$($parent.PSChildName)\$($instance.PSChildName)"
         Name = $name
         ConfigManagerErrorCode = $problem
+        Properties = @{}
+        PropertiesLoaded = $false
     }
 }
 
@@ -68,6 +205,13 @@ function Require-Gpu {
     $gpu = Get-Gpu
     if (-not $gpu) { throw "Supported GPU was not found: $hardwareId" }
     return $gpu
+}
+
+function Get-DeviceProperty($Gpu, [string]$KeyName) {
+    if ($Gpu.Properties.ContainsKey($KeyName)) { return $Gpu.Properties[$KeyName] }
+    if ($Gpu.PropertiesLoaded) { return $null }
+    try { return (Get-PnpDeviceProperty -InstanceId $Gpu.PNPDeviceID -KeyName $KeyName -ErrorAction Stop).Data }
+    catch { return $null }
 }
 
 function Get-EnumProperties($Gpu) {
@@ -78,29 +222,47 @@ function Get-EnumProperties($Gpu) {
 }
 
 function Get-DriverKey($Gpu) {
-    try {
-        return [string](Get-PnpDeviceProperty -InstanceId $Gpu.PNPDeviceID -KeyName 'DEVPKEY_Device_Driver' -ErrorAction Stop).Data
-    } catch {
-        return [string](Get-EnumProperties $Gpu).Driver
-    }
+    $value = [string](Get-DeviceProperty $Gpu 'DEVPKEY_Device_Driver')
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return [string](Get-EnumProperties $Gpu).Driver
 }
 
+function Get-ClassKeyValue($Gpu, [string]$Name) {
+    $driverKey = Get-DriverKey $Gpu
+    if ([string]::IsNullOrWhiteSpace($driverKey)) { return $null }
+    return (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$driverKey" -ErrorAction SilentlyContinue).$Name
+}
+
+# The device property store is authoritative. The class-key copies (InfPath,
+# DriverVersion) are only a fallback: they can be stale after a registry import.
 function Get-CurrentInf($Gpu) {
-    try { return (Get-PnpDeviceProperty -InstanceId $Gpu.PNPDeviceID -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop).Data }
-    catch {
-        $driverKey = Get-DriverKey $Gpu
-        if ([string]::IsNullOrWhiteSpace($driverKey)) { return $null }
-        return (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$driverKey" -ErrorAction Stop).InfPath
-    }
+    $value = [string](Get-DeviceProperty $Gpu 'DEVPKEY_Device_DriverInfPath')
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return [string](Get-ClassKeyValue $Gpu 'InfPath')
 }
 
 function Get-CurrentDriverVersion($Gpu) {
-    try { return (Get-PnpDeviceProperty -InstanceId $Gpu.PNPDeviceID -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction Stop).Data }
-    catch {
-        $driverKey = Get-DriverKey $Gpu
-        if ([string]::IsNullOrWhiteSpace($driverKey)) { return '' }
-        return (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$driverKey" -ErrorAction Stop).DriverVersion
-    }
+    $value = [string](Get-DeviceProperty $Gpu 'DEVPKEY_Device_DriverVersion')
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return [string](Get-ClassKeyValue $Gpu 'DriverVersion')
+}
+
+function Get-CurrentDriverService($Gpu) {
+    $value = [string](Get-DeviceProperty $Gpu 'DEVPKEY_Device_Service')
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return [string](Get-EnumProperties $Gpu).Service
+}
+
+function Get-ProblemCode($Gpu) {
+    $value = Get-DeviceProperty $Gpu 'DEVPKEY_Device_ProblemCode'
+    if ($null -ne $value) { return [uint32]$value }
+    return [uint32]$Gpu.ConfigManagerErrorCode
+}
+
+function Get-ProblemStatusText($Gpu) {
+    $value = Get-DeviceProperty $Gpu 'DEVPKEY_Device_ProblemStatus'
+    if ($null -eq $value) { return '' }
+    try { return ('0x{0:X8}' -f ([int64]$value -band 0xFFFFFFFFL)) } catch { return '' }
 }
 
 function Initialize-DisplayClassPaths($Gpu) {
@@ -119,17 +281,19 @@ function Try-InitializeDisplayClassPaths($Gpu) {
     } catch {
         $script:classNative = $null
         $script:classPath = $null
-        Write-Output "DISPLAY_CLASS=NotReady:$($_.Exception.Message)"
+        Write-Line "DISPLAY_CLASS=NotReady:$($_.Exception.Message)"
         return $false
     }
 }
 
 function Test-SecureBoot {
-    try { return [bool](Confirm-SecureBootUEFI) }
+    try { return [bool](Confirm-SecureBootUEFI -ErrorAction Stop) }
     catch {
         $registryValue = Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name UEFISecureBootEnabled -ErrorAction SilentlyContinue
         if ($null -ne $registryValue) { return [bool]$registryValue }
-        if ($_.Exception.Message -match 'not supported|지원되지') { return $false }
+        # Legacy BIOS and firmware without Secure Boot report "not supported".
+        # The exception type is checked because the message text is localized.
+        if ($_.Exception -is [PlatformNotSupportedException] -or $_.Exception.Message -match 'not supported') { return $false }
         throw
     }
 }
@@ -144,13 +308,11 @@ function Resolve-SafeChild([string]$Root, [string]$Relative) {
 
 function Enable-TestSigning {
     if (Test-SecureBoot) { throw 'Secure Boot is enabled. Select No Security in macOS Startup Security Utility first.' }
-    & bcdedit.exe /set testsigning on | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "BCDEdit failed with exit code $LASTEXITCODE" }
+    $null = Invoke-Native -FilePath 'bcdedit.exe' -Arguments @('/set', 'testsigning', 'on') -Operation 'BCDEdit'
 }
 
 function Disable-TestSigning {
-    & bcdedit.exe /set testsigning off | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "BCDEdit failed with exit code $LASTEXITCODE" }
+    $null = Invoke-Native -FilePath 'bcdedit.exe' -Arguments @('/set', 'testsigning', 'off') -Operation 'BCDEdit'
 }
 
 function Test-CurrentBootTestSigning {
@@ -163,6 +325,18 @@ function Test-MicrosoftWhcpCatalog([string]$CatalogPath) {
     if (-not (Test-Path -LiteralPath $CatalogPath)) { return $false }
     $sig = Get-AuthenticodeSignature -LiteralPath $CatalogPath
     return ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -like 'CN=Microsoft Windows Hardware Compatibility Publisher*')
+}
+
+function Test-LocalCertificateTrusted([string]$Subject) {
+    if ([string]::IsNullOrWhiteSpace($Subject)) { return $false }
+    $now = Get-Date
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        $match = Get-ChildItem "Cert:\LocalMachine\$store" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Subject -eq $Subject -and $_.NotAfter -gt $now } |
+            Select-Object -First 1
+        if (-not $match) { return $false }
+    }
+    return $true
 }
 
 function Apply-ProfileRegistry {
@@ -199,27 +373,18 @@ function Set-UpdateBlocks {
         if (-not [string]::IsNullOrWhiteSpace([string]$classPath)) { $paths = @($classPath) + $paths }
         foreach ($path in $paths) {
             if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
-            Set-ItemProperty -Path $path -Name Notify_DriverUpdate_hide -Type String -Value 'true'
-            Set-ItemProperty -Path $path -Name driverupdate_ui_component_na -Type String -Value 'true'
-            Set-ItemProperty -Path $path -Name driverupdate_runtime_component_na -Type String -Value 'true'
+            foreach ($name in $script:updateSuppressNames) {
+                Set-ItemProperty -Path $path -Name $name -Type String -Value 'true'
+            }
         }
     } else {
         $paths = @('HKLM:\SOFTWARE\AMD\CN')
         if (-not [string]::IsNullOrWhiteSpace([string]$classPath)) { $paths = @($classPath) + $paths }
         foreach ($path in $paths) {
-            foreach ($name in @('Notify_DriverUpdate_hide', 'driverupdate_ui_component_na', 'driverupdate_runtime_component_na')) {
+            foreach ($name in $script:updateSuppressNames) {
                 Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
             }
         }
-    }
-}
-
-function Get-CurrentDriverService($Gpu) {
-    try { return (Get-PnpDeviceProperty -InstanceId $Gpu.PNPDeviceID -KeyName 'DEVPKEY_Device_Service' -ErrorAction Stop).Data }
-    catch {
-        $driverKey = Get-DriverKey $Gpu
-        if ([string]::IsNullOrWhiteSpace($driverKey)) { return '' }
-        return (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$driverKey" -ErrorAction Stop).Service
     }
 }
 
@@ -240,36 +405,218 @@ function Assert-ActiveRuntimeFiles($Gpu) {
         if ($actual -ne [string]$assertion.sha256) {
             throw "Active runtime file hash mismatch for $($assertion.path). Expected=$($assertion.sha256) Actual=$actual"
         }
-        Write-Output "RUNTIME_FILE_OK=$($assertion.path)=$actual"
+        Write-Line "RUNTIME_FILE_OK=$($assertion.path)=$actual"
     }
 }
 
-function Restore-ExportedDisplayDriver([string]$BackupFolder) {
-    $restoreInf = Get-ChildItem -LiteralPath $BackupFolder -Filter '*.inf' -File -Recurse |
-        Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'DEV_7340' -Quiet } |
+# --- Registry values this tool changes in the display class key -------------
+# A blanket `reg import` of the exported class key used to be the rollback. It
+# also overwrote values Windows itself maintains (InfPath, DriverVersion...) with
+# stale ones, and wrote into whatever device owned that instance number at
+# restore time. Only the values this tool touches are tracked and restored.
+
+function Get-TrackedRegistryNames($SourceProfile) {
+    $items = @()
+    foreach ($setting in @($SourceProfile.registrySettings)) {
+        if ([string]$setting.root -eq 'DisplayClass') {
+            $items += [pscustomobject]@{ SubKey = [string]$setting.subKey; Name = [string]$setting.name }
+        }
+    }
+    foreach ($name in $script:updateSuppressNames) {
+        $items += [pscustomobject]@{ SubKey = ''; Name = $name }
+    }
+    return $items
+}
+
+function Resolve-ClassSubPath([string]$SubKey) {
+    if ([string]::IsNullOrWhiteSpace($SubKey)) { return $script:classPath }
+    return (Join-Path $script:classPath $SubKey)
+}
+
+function Save-RegistrySnapshot([string]$Folder) {
+    if ([string]::IsNullOrWhiteSpace([string]$script:classPath)) { return }
+    $entries = @()
+    foreach ($item in (Get-TrackedRegistryNames $profile)) {
+        $entry = [ordered]@{ SubKey = $item.SubKey; Name = $item.Name; Exists = $false; Kind = ''; Value = $null }
+        $key = Get-Item -LiteralPath (Resolve-ClassSubPath $item.SubKey) -ErrorAction SilentlyContinue
+        if ($key -and ($key.GetValueNames() -contains $item.Name)) {
+            $kind = [string]$key.GetValueKind($item.Name)
+            $raw = $key.GetValue($item.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $entry.Exists = $true
+            $entry.Kind = $kind
+            if ($kind -eq 'Binary') { $entry.Value = [Convert]::ToBase64String([byte[]]$raw) }
+            elseif ($kind -eq 'MultiString') { $entry.Value = @($raw) }
+            else { $entry.Value = $raw }
+        }
+        $entries += [pscustomobject]$entry
+    }
+    $snapshot = [ordered]@{
+        ClassKey = $script:classNative
+        ProfileId = [string]$profile.id
+        Entries = $entries
+    }
+    [IO.File]::WriteAllText((Join-Path $Folder 'registry-snapshot.json'), ($snapshot | ConvertTo-Json -Depth 6), $utf8NoBom)
+    Write-Line "REGISTRY_SNAPSHOT=$($entries.Count) values"
+}
+
+# Minimal reader for backups made before registry-snapshot.json existed:
+# returns "<subkey>|<name>" (lower case) -> @{ Kind; Value } for REG_DWORD and
+# REG_SZ values, relative to the first key in the export.
+function Read-RegFileValues([string]$RegPath) {
+    $map = @{}
+    $text = [IO.File]::ReadAllText($RegPath)
+    $rootKey = $null
+    $sub = $null
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^\[(.+)\]\s*$') {
+            $keyPath = $Matches[1]
+            if ($null -eq $rootKey) { $rootKey = $keyPath }
+            if ($keyPath.StartsWith($rootKey, [StringComparison]::OrdinalIgnoreCase)) {
+                $sub = $keyPath.Substring($rootKey.Length).TrimStart('\')
+            } else {
+                $sub = $null
+            }
+            continue
+        }
+        if ($null -eq $sub) { continue }
+        if ($line -match '^"((?:[^"\\]|\\.)*)"=dword:([0-9a-fA-F]{8})\s*$') {
+            $name = $Matches[1] -replace '\\(.)', '$1'
+            $value = [BitConverter]::ToInt32([BitConverter]::GetBytes([Convert]::ToUInt32($Matches[2], 16)), 0)
+            $map[($sub + '|' + $name).ToLowerInvariant()] = @{ Kind = 'DWord'; Value = $value }
+        }
+        elseif ($line -match '^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"\s*$') {
+            $name = $Matches[1] -replace '\\(.)', '$1'
+            $value = $Matches[2] -replace '\\(.)', '$1'
+            $map[($sub + '|' + $name).ToLowerInvariant()] = @{ Kind = 'String'; Value = $value }
+        }
+    }
+    return $map
+}
+
+function Get-BackupRegistryEntries([string]$Folder) {
+    $snapshotPath = Join-Path $Folder 'registry-snapshot.json'
+    if (Test-Path -LiteralPath $snapshotPath) {
+        $snapshot = Get-Content -LiteralPath $snapshotPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Write-Line 'REGISTRY_RESTORE_SOURCE=registry-snapshot.json'
+        return @($snapshot.Entries)
+    }
+
+    $sourceProfile = $profile
+    $backupProfilePath = Join-Path $Folder 'profile.json'
+    if (Test-Path -LiteralPath $backupProfilePath) {
+        try { $sourceProfile = Get-Content -LiteralPath $backupProfilePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    }
+    $regPath = Join-Path $Folder 'display-class.reg'
+    $known = @{}
+    if (Test-Path -LiteralPath $regPath) {
+        try { $known = Read-RegFileValues $regPath } catch { Write-Line "REGISTRY_RESTORE_WARNING=$($_.Exception.Message)" }
+    }
+    Write-Line 'REGISTRY_RESTORE_SOURCE=display-class.reg (legacy backup, tracked values only)'
+    $entries = @()
+    foreach ($item in (Get-TrackedRegistryNames $sourceProfile)) {
+        $lookup = ($item.SubKey + '|' + $item.Name).ToLowerInvariant()
+        if ($known.ContainsKey($lookup)) {
+            $entries += [pscustomobject]@{ SubKey = $item.SubKey; Name = $item.Name; Exists = $true; Kind = $known[$lookup].Kind; Value = $known[$lookup].Value }
+        } else {
+            $entries += [pscustomobject]@{ SubKey = $item.SubKey; Name = $item.Name; Exists = $false; Kind = ''; Value = $null }
+        }
+    }
+    return $entries
+}
+
+function Restore-TrackedRegistry([string]$Folder) {
+    $restored = 0
+    $removed = 0
+    foreach ($entry in (Get-BackupRegistryEntries $Folder)) {
+        $path = Resolve-ClassSubPath ([string]$entry.SubKey)
+        $name = [string]$entry.Name
+        if ([bool]$entry.Exists) {
+            if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+            $kind = [string]$entry.Kind
+            $value = switch ($kind) {
+                'DWord' { [int]$entry.Value }
+                'QWord' { [long]$entry.Value }
+                'Binary' { ,[Convert]::FromBase64String([string]$entry.Value) }
+                'MultiString' { ,[string[]]@($entry.Value) }
+                default { [string]$entry.Value }
+            }
+            if ($kind -notin @('DWord', 'QWord', 'Binary', 'MultiString', 'ExpandString')) { $kind = 'String' }
+            New-ItemProperty -LiteralPath $path -Name $name -PropertyType $kind -Value $value -Force | Out-Null
+            $restored++
+        }
+        elseif (Test-Path -LiteralPath $path) {
+            if ((Get-Item -LiteralPath $path).GetValueNames() -contains $name) {
+                Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue
+                $removed++
+            }
+        }
+    }
+    Write-Line "REGISTRY_RESTORE=Restored:$restored Removed:$removed"
+}
+
+function Find-BackupInf([string]$Folder) {
+    $deviceToken = if ($hardwareId -match 'DEV_[0-9A-Fa-f]{4}') { $Matches[0] } else { 'DEV_' }
+    $inf = Get-ChildItem -LiteralPath $Folder -Filter '*.inf' -File -Recurse |
+        Where-Object { Select-String -LiteralPath $_.FullName -Pattern $deviceToken -SimpleMatch -Quiet } |
         Select-Object -First 1
-    if (-not $restoreInf) { throw "No Radeon Pro 5500M INF was found in rollback backup: $BackupFolder" }
+    if (-not $inf) { throw "No display driver INF for $deviceToken was found in the backup: $Folder" }
+    return $inf
+}
+
+function Restore-ExportedDisplayDriver([string]$Folder) {
+    $restoreInf = Find-BackupInf $Folder
+    Write-Line "RESTORE_INF=$($restoreInf.FullName)"
 
     $restoreGpu = Require-Gpu
-    $activeInf = Get-CurrentInf $restoreGpu
-    if (-not [string]::IsNullOrWhiteSpace([string]$activeInf) -and $activeInf -match '^oem\d+\.inf$') {
-        & pnputil.exe /delete-driver $activeInf /uninstall /force | Out-Null
-        if ($LASTEXITCODE -notin @(0, 3010)) { throw "Rollback removal failed with exit code $LASTEXITCODE" }
+    $activeInf = ([string](Get-CurrentInf $restoreGpu)).ToLowerInvariant()
+
+    # The backup goes into the driver store before the current driver is removed,
+    # so Windows moves the device straight to it (see the Install action).
+    Write-Step 'restore-stage'
+    $restoreName = Add-DriverPackage $restoreInf.FullName 'Backup driver staging'
+    Write-Line "DRIVER_STAGED=$restoreName"
+
+    Write-Step 'restore-install'
+    if ($activeInf -notmatch '^oem\d+\.inf$') {
+        Write-Line "DRIVER_REMOVE=SkippedInboxDriver:$activeInf"
+    } elseif ($activeInf -eq $restoreName) {
+        Write-Line "DRIVER_REMOVE=SkippedSamePackage:$activeInf"
+    } else {
+        Write-Line "DRIVER_REMOVE=$activeInf"
+        $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/delete-driver', $activeInf, '/uninstall', '/force') `
+            -SuccessCodes @(0, 3010) -Operation 'Current driver removal'
     }
-    & pnputil.exe /add-driver $restoreInf.FullName /install | Out-Null
-    if ($LASTEXITCODE -notin @(0, 3010)) { throw "Rollback installation failed with exit code $LASTEXITCODE" }
-    $registry = Join-Path $BackupFolder 'display-class.reg'
-    if (Test-Path -LiteralPath $registry) { & reg.exe import $registry | Out-Null }
-    Write-Output "ROLLBACK=Restored:$BackupFolder"
+    $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/add-driver', $restoreInf.FullName, '/install') `
+        -SuccessCodes $script:pnputilDone -Operation 'Backup driver installation'
+
+    Write-Step 'restore-registry'
+    $restoreGpu = $null
+    for ($attempt = 0; $attempt -lt 20 -and -not $restoreGpu; $attempt++) {
+        Start-Sleep -Seconds 1
+        $restoreGpu = Get-Gpu
+    }
+    if ($restoreGpu -and (Try-InitializeDisplayClassPaths $restoreGpu)) {
+        Restore-TrackedRegistry $Folder
+    } else {
+        Write-Line 'REGISTRY_RESTORE=Skipped:display class key not available'
+    }
+    if ($restoreGpu) {
+        Write-Line "ACTIVE_DRIVER_VERSION=$([string](Get-CurrentDriverVersion $restoreGpu))"
+        Write-Line "PROBLEM_CODE=$(Get-ProblemCode $restoreGpu)"
+    }
+    Write-Line "ROLLBACK=Restored:$Folder"
 }
 
 if ($Action -eq 'Status') {
     $gpu = Get-Gpu
     $secureBoot = Test-SecureBoot
-    $bcd = (& bcdedit.exe /enum all | Out-String)
     $testSigning = $false
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $bcd = (& bcdedit.exe /enum '{current}' 2>$null | Out-String) } catch { $bcd = '' }
+    $ErrorActionPreference = $previousPreference
     $prefix = 'testsigning'
-    $reader = New-Object IO.StringReader($bcd)
+    $reader = New-Object IO.StringReader([string]$bcd)
     while (($line = $reader.ReadLine()) -ne $null) {
         $trimmed = $line.Trim()
         if ($trimmed.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -278,31 +625,30 @@ if ($Action -eq 'Status') {
             break
         }
     }
-    $certSubject = [string]$profile.certificateSubject
-    $certImported = $false
-    if (-not [string]::IsNullOrWhiteSpace($certSubject)) {
-        $certImported = [bool](
-            (Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-                Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date) } |
-                Select-Object -First 1) -and
-            (Get-ChildItem Cert:\LocalMachine\TrustedPublisher -ErrorAction SilentlyContinue |
-                Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date) } |
-                Select-Object -First 1)
-        )
+    $driverDate = ''
+    $driverProvider = ''
+    $rebootRequired = $false
+    if ($gpu) {
+        $rawDate = Get-DeviceProperty $gpu 'DEVPKEY_Device_DriverDate'
+        if ($rawDate) { try { $driverDate = ([datetime]$rawDate).ToUniversalTime().ToString('yyyy-MM-dd') } catch {} }
+        $driverProvider = [string](Get-DeviceProperty $gpu 'DEVPKEY_Device_DriverProvider')
+        $rebootRequired = [bool](Get-DeviceProperty $gpu 'DEVPKEY_Device_IsRebootRequired')
     }
-    $inf = if ($gpu) { Get-CurrentInf $gpu } else { '' }
-    $version = if ($gpu) { Get-CurrentDriverVersion $gpu } else { '' }
     [ordered]@{
         HardwarePresent = [bool]$gpu
         GpuName = if ($gpu) { [string]$gpu.Name } else { '' }
         HardwareId = if ($gpu) { [string]$gpu.PNPDeviceID } else { '' }
-        ProblemCode = if ($gpu) { [uint32]$gpu.ConfigManagerErrorCode } else { 0 }
+        ProblemCode = if ($gpu) { [uint32](Get-ProblemCode $gpu) } else { 0 }
+        ProblemStatus = if ($gpu) { [string](Get-ProblemStatusText $gpu) } else { '' }
         SecureBootEnabled = $secureBoot
         TestSigningConfigured = $testSigning
         TestSigningActive = [bool](Test-CurrentBootTestSigning)
-        CertificateImported = $certImported
-        DriverVersion = [string]$version
-        DriverInf = [string]$inf
+        CertificateImported = [bool](Test-LocalCertificateTrusted ([string]$profile.certificateSubject))
+        DriverVersion = if ($gpu) { [string](Get-CurrentDriverVersion $gpu) } else { '' }
+        DriverInf = if ($gpu) { [string](Get-CurrentInf $gpu) } else { '' }
+        DriverDate = $driverDate
+        DriverProvider = $driverProvider
+        DeviceRebootRequired = $rebootRequired
     } | ConvertTo-Json -Compress
     exit 0
 }
@@ -310,14 +656,14 @@ if ($Action -eq 'Status') {
 if ($Action -eq 'EnableTestSigning') {
     Require-Gpu | Out-Null
     Enable-TestSigning
-    Write-Output 'TESTSIGNING=EnabledForNextBoot'
+    Write-Line 'TESTSIGNING=EnabledForNextBoot'
     exit 0
 }
 
 if ($Action -eq 'DisableTestSigning') {
     Require-Gpu | Out-Null
     Disable-TestSigning
-    Write-Output 'TESTSIGNING=DisabledForNextBoot'
+    Write-Line 'TESTSIGNING=DisabledForNextBoot'
     exit 0
 }
 
@@ -325,16 +671,39 @@ if ($Action -eq 'ConfigureDefaults') {
     $gpu = Require-Gpu
     Try-InitializeDisplayClassPaths $gpu | Out-Null
     Set-UpdateBlocks
-    Write-Output 'DEFAULTS=Configured'
+    Write-Line 'DEFAULTS=Configured'
+    exit 0
+}
+
+if ($Action -eq 'RemoveCertificate') {
+    $subject = [string]$profile.certificateSubject
+    if ([string]::IsNullOrWhiteSpace($subject)) { throw 'The selected profile does not define a local certificate subject.' }
+    $gpu = Get-Gpu
+    if ($gpu -and ([string](Get-CurrentDriverVersion $gpu) -eq [string]$profile.driverVersion)) {
+        throw 'The locally signed driver is still installed. Restore a backup driver first, then remove the certificate.'
+    }
+    $removed = 0
+    foreach ($store in 'TrustedPublisher', 'Root', 'My') {
+        $found = @(Get-ChildItem "Cert:\LocalMachine\$store" -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq $subject })
+        foreach ($certificate in $found) {
+            if ($store -eq 'My') { Remove-Item -LiteralPath $certificate.PSPath -DeleteKey -Force }
+            else { Remove-Item -LiteralPath $certificate.PSPath -Force }
+            $removed++
+            Write-Line "CERTIFICATE_REMOVED=$store/$($certificate.Thumbprint)"
+        }
+    }
+    Write-Line "CERTIFICATES_REMOVED=$removed"
     exit 0
 }
 
 if ($Action -eq 'Install') {
+    Write-Step 'validate'
     if (-not (Test-Path -LiteralPath $PackageRoot)) { throw "Prepared package not found: $PackageRoot" }
-    Write-Output "INSTALL_PROFILE=$($profile.id)"
-    Write-Output "PACKAGE_ROOT=$PackageRoot"
+    Write-Line "INSTALL_PROFILE=$($profile.id)"
+    Write-Line "PACKAGE_ROOT=$PackageRoot"
     $gpu = Require-Gpu
-    Write-Output "GPU=$($gpu.Name)"
+    Write-Line "GPU=$($gpu.Name)"
+    Write-Line "CURRENT_DRIVER=$([string](Get-CurrentDriverVersion $gpu)) ($([string](Get-CurrentInf $gpu)))"
     Try-InitializeDisplayClassPaths $gpu | Out-Null
     $kernelModified = if ($null -ne $profile.kernelDriverModified) { [bool]$profile.kernelDriverModified } else { $true }
     $catalog = Resolve-SafeChild $PackageRoot ([string]$profile.catalogFile)
@@ -342,30 +711,22 @@ if ($Action -eq 'Install') {
 
     if ($kernelModified) {
         Enable-TestSigning
-        Write-Output 'TESTSIGNING=EnabledForNextBoot'
+        Write-Line 'TESTSIGNING=EnabledForNextBoot'
         if (-not (Test-CurrentBootTestSigning)) {
             throw 'Test-signing is configured but is not active in the current Windows session. Restart Windows, then run installation.'
         }
     } elseif ($usesMicrosoftCatalog) {
-        Write-Output 'TESTSIGNING=NotRequired'
-        Write-Output 'CATALOG_TRUST=Microsoft_WHCP'
+        Write-Line 'TESTSIGNING=NotRequired'
+        Write-Line 'CATALOG_TRUST=Microsoft_WHCP'
     } else {
         $certSubject = [string]$profile.certificateSubject
-        $certOk = (
-            (Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-                Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date) } |
-                Select-Object -First 1) -and
-            (Get-ChildItem Cert:\LocalMachine\TrustedPublisher -ErrorAction SilentlyContinue |
-                Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date) } |
-                Select-Object -First 1)
-        )
-        if (-not $certOk) {
+        if (-not (Test-LocalCertificateTrusted $certSubject)) {
             throw "Local signing certificate '$certSubject' is not present in Root and TrustedPublisher stores. Run Prepare first to import it."
         }
-        Write-Output 'TESTSIGNING=NotRequired'
+        Write-Line 'TESTSIGNING=NotRequired'
     }
     $kernel = Resolve-SafeChild $PackageRoot ([string]$profile.kernelDriverPath)
-    Write-Output 'SIGNATURE_CHECK=Started'
+    Write-Line 'SIGNATURE_CHECK=Started'
     $catSig = Get-AuthenticodeSignature -LiteralPath $catalog
     if ($usesMicrosoftCatalog) {
         if ($catSig.Status -ne 'Valid' -or $catSig.SignerCertificate.Subject -notlike 'CN=Microsoft Windows Hardware Compatibility Publisher*') {
@@ -374,86 +735,207 @@ if ($Action -eq 'Install') {
     } elseif ($catSig.Status -ne 'Valid' -or $catSig.SignerCertificate.Subject -ne [string]$profile.certificateSubject) {
         throw "Catalog signature validation failed: $catalog"
     }
-    Write-Output "SIGNATURE_OK=$catalog"
-    $kernelModified = if ($null -ne $profile.kernelDriverModified) { [bool]$profile.kernelDriverModified } else { $true }
+    Write-Line "SIGNATURE_OK=$catalog"
+    $kernelSig = Get-AuthenticodeSignature -LiteralPath $kernel
     if ($kernelModified) {
-        $kernelSig = Get-AuthenticodeSignature -LiteralPath $kernel
         if ($kernelSig.Status -ne 'Valid' -or $kernelSig.SignerCertificate.Subject -ne [string]$profile.certificateSubject) {
             throw "Kernel signature validation failed: $kernel"
         }
-    } else {
-        $kernelSig = Get-AuthenticodeSignature -LiteralPath $kernel
-        if ($kernelSig.Status -ne 'Valid') {
-            throw "Original kernel driver signature is invalid: $kernel"
-        }
+    } elseif ($kernelSig.Status -ne 'Valid') {
+        throw "Original kernel driver signature is invalid: $kernel"
     }
-    Write-Output "SIGNATURE_OK=$kernel"
+    Write-Line "SIGNATURE_OK=$kernel"
 
-    $currentInf = Get-CurrentInf $gpu
-    $currentIsOem = -not [string]::IsNullOrWhiteSpace([string]$currentInf) -and [string]$currentInf -match '^oem\d+\.inf$'
+    Write-Step 'backup'
+    $currentInf = [string](Get-CurrentInf $gpu)
+    $currentIsOem = $currentInf -match '^oem\d+\.inf$'
     $backup = $null
     if ($currentIsOem) {
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
         $backup = Join-Path $env:ProgramData "AMD BootCamp Driver Studio\Backups\$stamp"
         New-Item -ItemType Directory -Path $backup -Force | Out-Null
-        Write-Output "BACKUP_FOLDER=$backup"
-        Write-Output "DRIVER_EXPORT=$currentInf"
-        & pnputil.exe /export-driver $currentInf $backup | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Driver backup failed with exit code $LASTEXITCODE" }
-        if (-not [string]::IsNullOrWhiteSpace([string]$classNative)) {
-            & reg.exe export $classNative (Join-Path $backup 'display-class.reg') /y | Out-Null
-        }
+        Write-Line "BACKUP_FOLDER=$backup"
+        Write-Line "DRIVER_EXPORT=$currentInf"
+        $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/export-driver', $currentInf, $backup) -Operation 'Driver backup'
         Copy-Item -LiteralPath $ProfilePath -Destination (Join-Path $backup 'profile.json') -Force
+        Save-RegistrySnapshot $backup
+        if (-not [string]::IsNullOrWhiteSpace([string]$classNative)) {
+            # Kept for reference only. Restores use registry-snapshot.json.
+            try {
+                $null = Invoke-Native -FilePath 'reg.exe' -Arguments @('export', $classNative, (Join-Path $backup 'display-class.reg'), '/y') -Operation 'Registry export'
+            } catch {
+                Write-Line "REGISTRY_EXPORT=Skipped:$($_.Exception.Message)"
+            }
+        }
     } else {
-        Write-Output "BACKUP=SkippedNoPreviousOemDriver:$currentInf"
+        Write-Line "BACKUP=SkippedNoPreviousOemDriver:$currentInf"
     }
 
-    $driverRemoved = $false
+    $swapStarted = $false          # from here on the device may no longer run its previous driver
+    $newDriverBound = $false
+    $registryPrepared = $false
+    $previousRemoved = $false
+    $stagedName = ''
+    $stagedFingerprint = ''
+    $currentInf = $currentInf.ToLowerInvariant()
+    $previousFingerprint = if ($currentIsOem) { Get-InfFingerprint $currentInf } else { '' }
     try {
-        if ($currentIsOem) {
-            Write-Output "DRIVER_REMOVE=$currentInf"
-            & pnputil.exe /delete-driver $currentInf /uninstall /force | Out-Null
-            if ($LASTEXITCODE -notin @(0, 3010)) { throw "Driver removal failed with exit code $LASTEXITCODE" }
-            $driverRemoved = $true
-        }
         $inf = Resolve-SafeChild $PackageRoot ([string]$profile.infName)
-        Write-Output "DRIVER_INSTALL=$inf"
-        & pnputil.exe /add-driver $inf /install | Out-Null
-        if ($LASTEXITCODE -notin @(0, 3010)) { throw "Driver installation failed with exit code $LASTEXITCODE" }
-
         $expectedVersion = [string]$profile.driverVersion
-        $activeVersion = ''
-        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+
+        # The new package is copied into the driver store BEFORE the current
+        # driver is touched. On this hardware the inbox Basic Display driver
+        # cannot take over once the AMD driver is gone (it fails to start with
+        # 0xC00000E5), so removing the old driver first left nothing to draw the
+        # screen for the whole copy and for everything after it. With the new
+        # package already in the store, the device goes straight from the old
+        # driver to the new one and the slow copy happens while the screen works.
+        Write-Step 'stage'
+        Write-Line "DRIVER_STAGE=$inf"
+        $stagedName = Add-DriverPackage $inf 'Driver staging'
+        $stagedFingerprint = Get-InfFingerprint $stagedName
+        Write-Line "DRIVER_STAGED=$stagedName"
+
+        # The driver reads its Boot Camp values when it starts, and the display
+        # class key survives a driver change: write them before the swap so they
+        # are already there for the very first start. They are written again
+        # afterwards because the INF resets some of them.
+        if ($backup -and -not [string]::IsNullOrWhiteSpace([string]$classPath)) {
+            Apply-ProfileRegistry
+            $registryPrepared = $true
+            Write-Line 'PROFILE_REGISTRY=Prepared'
+        }
+
+        Write-Step 'install'
+        Write-Line "DRIVER_INSTALL=$inf"
+        $swapStarted = $true
+        $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/add-driver', $inf, '/install') `
+            -SuccessCodes $script:pnputilDone -Operation 'Driver installation'
+
+        $bound = $false
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            $gpu = Get-Gpu
+            $bound = Test-DriverBound $gpu $expectedVersion $stagedName
+            if ($bound) { break }
             Start-Sleep -Seconds 1
-            $gpu = Require-Gpu
-            $activeVersion = [string](Get-CurrentDriverVersion $gpu)
-            if ($activeVersion -eq $expectedVersion) { break }
         }
-        if ($activeVersion -ne $expectedVersion) {
-            throw "The newly installed driver did not become active. Expected $expectedVersion, active $activeVersion"
+        if (-not $bound -and $currentIsOem -and $currentInf -ne $stagedName) {
+            # Windows kept the previous driver because it ranks at least as high.
+            # Removing that package makes the staged one the best match, and
+            # Windows moves the device to it as part of the removal.
+            Write-Line "DRIVER_REMOVE=$currentInf"
+            $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/delete-driver', $currentInf, '/uninstall', '/force') `
+                -SuccessCodes @(0, 3010) -Operation 'Previous driver removal'
+            $previousRemoved = $true
+            $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/add-driver', $inf, '/install') `
+                -SuccessCodes $script:pnputilDone -Operation 'Driver installation'
         }
-        $problemCode = [uint32]$gpu.ConfigManagerErrorCode
-        if ($problemCode -ne 0) { throw "The newly installed driver reported Device Manager problem code $problemCode" }
+
+        Write-Step 'verify'
+        for ($attempt = 0; $attempt -lt 60 -and -not $bound; $attempt++) {
+            Start-Sleep -Seconds 1
+            $gpu = Get-Gpu
+            $bound = Test-DriverBound $gpu $expectedVersion $stagedName
+        }
+        if (-not $gpu) { throw "Supported GPU was not found after installation: $hardwareId" }
+        $activeVersion = [string](Get-CurrentDriverVersion $gpu)
+        $activeInf = ([string](Get-CurrentInf $gpu)).ToLowerInvariant()
+        if (-not $bound) {
+            throw "The newly installed driver did not become active. Expected $expectedVersion ($stagedName), active $activeVersion ($activeInf)"
+        }
+        $newDriverBound = $true
+        Write-Line "ACTIVE_DRIVER_VERSION=$activeVersion"
+        Write-Line "ACTIVE_DRIVER_INF=$activeInf"
         Initialize-DisplayClassPaths $gpu
-        Write-Output "ACTIVE_DRIVER_VERSION=$activeVersion"
         Assert-ActiveRuntimeFiles $gpu
-        Write-Output 'RUNTIME_FILES=Verified'
+        Write-Line 'RUNTIME_FILES=Verified'
+
+        Write-Step 'registry'
         Apply-ProfileRegistry
-        Write-Output 'PROFILE_REGISTRY=Applied'
+        Write-Line 'PROFILE_REGISTRY=Applied'
         Set-UpdateBlocks
-        Write-Output 'UPDATE_POLICIES=Applied'
-        Write-Output "BACKUP=$(if ($backup) { $backup } else { 'NONE' })"
+        Write-Line 'UPDATE_POLICIES=Applied'
+
+        # A driver that fails after starting is flagged a moment later, so the
+        # device is looked at more than once before it is called healthy.
+        $problemCode = Get-ProblemCode $gpu
+        for ($attempt = 0; $attempt -lt 4 -and $problemCode -eq 0; $attempt++) {
+            Start-Sleep -Seconds 1
+            $current = Get-Gpu
+            if ($current) { $gpu = $current; $problemCode = Get-ProblemCode $gpu }
+        }
+        if ($script:fatalProblemCodes -contains [int]$problemCode) {
+            throw "The newly installed driver reported Device Manager problem code $problemCode, which a restart cannot fix."
+        }
+        # Any other problem code (typically 43 right after a display driver swap)
+        # clears when Windows restarts: the driver is kept, and because nothing
+        # can draw the screen in that state the worker restarts Windows itself.
+
+        # The previous package is no longer on the device. It is exported in the
+        # backup folder; leaving a second AMD display package in the store would
+        # only give Windows something to fall back to unasked. This comes after
+        # the check above so that a rollback still finds the package in the store.
+        if ($currentIsOem -and -not $previousRemoved -and $currentInf -ne $activeInf) {
+            Write-Step 'remove'
+            Remove-UnusedDriverPackage $currentInf $previousFingerprint 'PREVIOUS_DRIVER_PACKAGE'
+        }
+
+        Write-Step 'done'
+        Write-Line "PROBLEM_CODE=$problemCode"
+        if ($problemCode -ne 0) {
+            Write-Line "PROBLEM_STATUS=$(Get-ProblemStatusText $gpu)"
+            Write-Line 'RESULT=InstalledPendingRestart'
+        } else {
+            Write-Line 'RESULT=InstalledActive'
+        }
+        Write-Line 'REBOOT_REQUIRED=1'
+        Write-Line "BACKUP=$(if ($backup) { $backup } else { 'NONE' })"
         exit 0
     }
     catch {
         $installError = $_.Exception
-        if ($driverRemoved -and $backup) {
+        Write-Line "INSTALL_ERROR=$(([string]$installError.Message) -replace '\s*[\r\n]+\s*', ' ')"
+        if (-not $swapStarted) {
+            # Nothing was done to the device yet: only tidy up.
+            if ($registryPrepared) {
+                try { Restore-TrackedRegistry $backup } catch { Write-Line "REGISTRY_RESTORE=Failed:$($_.Exception.Message)" }
+            }
+            if ($stagedName -ne $currentInf) {
+                Remove-UnusedDriverPackage $stagedName $stagedFingerprint 'STAGED_DRIVER_PACKAGE'
+            }
+        }
+        elseif ($backup) {
             try {
-                Write-Output "ROLLBACK=Started:$backup"
+                Write-Step 'rollback'
+                Write-Line "ROLLBACK=Started:$backup"
                 Restore-ExportedDisplayDriver $backup
+                Write-Line 'REBOOT_REQUIRED=1'
+                # The new package must not stay behind in the store: it ranks as
+                # high as the restored driver and is newer.
+                $restoredInf = ([string](Get-CurrentInf (Require-Gpu))).ToLowerInvariant()
+                if ($stagedName -ne $restoredInf -and $stagedName -ne $currentInf) {
+                    Remove-UnusedDriverPackage $stagedName $stagedFingerprint 'STAGED_DRIVER_PACKAGE'
+                }
             }
             catch {
-                Write-Output "ROLLBACK=Failed:$($_.Exception.Message)"
+                Write-Line "ROLLBACK=Failed:$($_.Exception.Message)"
+            }
+        }
+        elseif ($newDriverBound) {
+            # There was no previous OEM driver to go back to: remove the new one
+            # so Windows falls back to its inbox display driver.
+            try {
+                Write-Step 'rollback'
+                $failedInf = [string](Get-CurrentInf (Require-Gpu))
+                if ($failedInf -match '^oem\d+\.inf$') {
+                    $null = Invoke-Native -FilePath 'pnputil.exe' -Arguments @('/delete-driver', $failedInf, '/uninstall', '/force') `
+                        -SuccessCodes @(0, 3010) -Operation 'New driver removal'
+                    Write-Line "ROLLBACK=RemovedNewDriver:$failedInf"
+                    Write-Line 'REBOOT_REQUIRED=1'
+                }
+            }
+            catch {
+                Write-Line "ROLLBACK=Failed:$($_.Exception.Message)"
             }
         }
         throw $installError
@@ -461,21 +943,16 @@ if ($Action -eq 'Install') {
 }
 
 if ($Action -eq 'Restore') {
-    $gpu = Require-Gpu
-    if (-not (Test-Path -LiteralPath $BackupFolder)) { throw "Backup folder not found: $BackupFolder" }
-    $inf = Get-ChildItem -LiteralPath $BackupFolder -Filter '*.inf' -File -Recurse |
-        Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'DEV_7340' -Quiet } | Select-Object -First 1
-    if (-not $inf) { throw 'No Radeon Pro 5500M INF was found in the backup.' }
-    $currentInf = Get-CurrentInf $gpu
-    if (-not [string]::IsNullOrWhiteSpace([string]$currentInf) -and [string]$currentInf -match '^oem\d+\.inf$') {
-        & pnputil.exe /delete-driver $currentInf /uninstall /force | Out-Null
-        if ($LASTEXITCODE -notin @(0, 3010)) { throw "Current driver removal failed with exit code $LASTEXITCODE" }
-    } else {
-        Write-Output "DRIVER_REMOVE=SkippedInboxDriver:$currentInf"
+    Write-Step 'validate'
+    Require-Gpu | Out-Null
+    if ([string]::IsNullOrWhiteSpace($BackupFolder) -or -not (Test-Path -LiteralPath $BackupFolder)) {
+        throw "Backup folder not found: $BackupFolder"
     }
-    & pnputil.exe /add-driver $inf.FullName /install | Out-Null
-    if ($LASTEXITCODE -notin @(0, 3010)) { throw "Backup restoration failed with exit code $LASTEXITCODE" }
-    $registry = Join-Path $BackupFolder 'display-class.reg'
-    if (Test-Path -LiteralPath $registry) { & reg.exe import $registry | Out-Null }
-    Write-Output 'RESTORE=Completed'
+    Write-Line "BACKUP_FOLDER=$BackupFolder"
+    Restore-ExportedDisplayDriver $BackupFolder
+    Write-Step 'done'
+    Write-Line 'RESULT=Restored'
+    Write-Line 'REBOOT_REQUIRED=1'
+    Write-Line 'RESTORE=Completed'
+    exit 0
 }

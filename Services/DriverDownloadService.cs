@@ -14,6 +14,7 @@ public sealed class DriverDownloadService
 
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> DownloadGates =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
     private readonly AppLogger _log;
     private readonly HttpClient _client;
 
@@ -112,8 +113,9 @@ public sealed class DriverDownloadService
         {
             _log.Info($"Downloading official AMD {profile.MarketingVersion} package from {installerUrl}");
             using var request = CreateRequest(profile, installerUrl);
-            using var response = await _client.SendAsync(request,
-                HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await WithStallTimeoutAsync(
+                token => _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token),
+                cancellationToken);
             response.EnsureSuccessStatusCode();
             ValidateResponse(response, profile);
 
@@ -130,7 +132,8 @@ public sealed class DriverDownloadService
                 var buffer = new byte[1024 * 1024];
                 while (true)
                 {
-                    var read = await input.ReadAsync(buffer, cancellationToken);
+                    var read = await WithStallTimeoutAsync(
+                        token => input.ReadAsync(buffer, token).AsTask(), cancellationToken);
                     if (read == 0) break;
                     await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                     total += read;
@@ -171,6 +174,27 @@ public sealed class DriverDownloadService
         {
             TryDelete(partial);
             TryDelete(destination + ".partial");
+        }
+    }
+
+    /// <summary>
+    /// The client itself has no timeout because the download legitimately takes minutes. Each
+    /// network step is bounded instead, so a stalled connection fails rather than hanging forever.
+    /// </summary>
+    private static async Task<T> WithStallTimeoutAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken)
+    {
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stall.CancelAfter(StallTimeout);
+        try
+        {
+            return await operation(stall.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"The AMD server sent no data for {StallTimeout.TotalSeconds:0} seconds. Check the connection and try again.");
         }
     }
 

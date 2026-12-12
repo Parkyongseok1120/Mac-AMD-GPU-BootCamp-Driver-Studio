@@ -11,7 +11,14 @@ public partial class App : Application
 
     public App()
     {
-        UnhandledException += (_, e) => WriteStartupError("Application.UnhandledException", e.Exception);
+        UnhandledException += (_, e) =>
+        {
+            WriteStartupError("Application.UnhandledException", e.Exception);
+            // Once the window is up, an error in an event handler is shown to the user instead of
+            // silently ending the process in the middle of whatever they were doing.
+            if (MainWindowInstance is MainWindow window && window.ReportUnhandledError(e.Exception))
+                e.Handled = true;
+        };
         try
         {
             InitializeComponent();
